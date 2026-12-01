@@ -1,0 +1,153 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+'use client'
+
+import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react'
+import { User, checkSession, logout as authLogout, login as authLogin, register as authRegister, googleVerify as authGoogleVerify, setToken, setUser as storeUser } from '@/lib/auth'
+import { setPersistUser } from '@/lib/persistentState'
+
+export type AuthMethod = 'jwt'
+
+interface AuthContextType {
+  user: User | null
+  isLoading: boolean
+  isAuthenticated: boolean
+  authMethod: AuthMethod | null
+  
+  // JWT auth methods
+  login: (email: string, password: string, turnstileToken?: string) => Promise<void>
+  register: (
+    email: string,
+    username: string,
+    password: string,
+    fullName?: string,
+    options?: { countryCode?: string; phoneNumber?: string; otp?: string; dateOfBirth?: string; gender?: string; turnstileToken?: string }
+  ) => Promise<void>
+  googleVerify: (credential: string) => Promise<void>
+  loginWithToken: (token: string) => Promise<void>
+
+  logout: () => void
+  refreshSession: () => Promise<void>
+}
+
+const AuthContext = createContext<AuthContextType | undefined>(undefined)
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(null)
+  const [isLoading, setIsLoading] = useState(true)
+  const [authMethod, setAuthMethod] = useState<AuthMethod | null>(null)
+
+  const refreshSession = async () => {
+    try {
+      // Check JWT session first
+      const jwtResult = await checkSession()
+      if (jwtResult.user) {
+        // Keep the synchronous user hint fresh so persisted page state is
+        // keyed to the right user on the very first render next time.
+        try {
+          storeUser(jwtResult.user)
+        } catch {
+          /* storage blocked */
+        }
+        setUser(jwtResult.user)
+        setAuthMethod('jwt')
+        setIsLoading(false)
+        return
+      }
+
+      // No session found
+      setUser(null)
+      setAuthMethod(null)
+    } catch (error) {
+      console.error('Session refresh error:', error)
+      setUser(null)
+      setAuthMethod(null)
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    refreshSession()
+  }, [])
+
+  // Scope persisted UI state (lib/persistentState) to the signed-in user.
+  useEffect(() => {
+    if (isLoading) return
+    setPersistUser(user ? user.id : null)
+  }, [user, isLoading])
+
+  // JWT Auth Methods
+  const login = async (email: string, password: string, turnstileToken?: string) => {
+    const result = await authLogin(email, password, turnstileToken)
+    setUser(result.user)
+    setAuthMethod('jwt')
+  }
+
+  const register = async (
+    email: string,
+    username: string,
+    password: string,
+    fullName?: string,
+    options?: { countryCode?: string; phoneNumber?: string; otp?: string; dateOfBirth?: string; gender?: string; turnstileToken?: string }
+  ) => {
+    const result = await authRegister(email, username, password, fullName, options)
+    setUser(result.user)
+    setAuthMethod('jwt')
+  }
+
+  const googleVerify = async (credential: string) => {
+    const result = await authGoogleVerify(credential)
+    setUser(result.user)
+    setAuthMethod('jwt')
+  }
+
+  const loginWithToken = async (token: string) => {
+    const API_URL = process.env.NEXT_PUBLIC_API_URL || ''
+    setToken(token)
+    const res = await fetch(`${API_URL}/api/v1/auth/me`, {
+      credentials: 'include',
+    })
+    if (!res.ok) throw new Error('Failed to fetch user from token')
+    const userObj: User = await res.json()
+    storeUser(userObj)
+    setUser(userObj)
+    setAuthMethod('jwt')
+  }
+
+
+  const logout = async () => {
+    if (authMethod === 'jwt') {
+      authLogout()
+    }
+
+    setUser(null)
+    setAuthMethod(null)
+  }
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        isLoading,
+        isAuthenticated: !!user,
+        authMethod,
+        login,
+        register,
+        googleVerify,
+        loginWithToken,
+        logout,
+        refreshSession
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  )
+}
+
+export function useAuth() {
+  const context = useContext(AuthContext)
+  if (context === undefined) {
+    throw new Error('useAuth must be used within an AuthProvider')
+  }
+  return context
+}

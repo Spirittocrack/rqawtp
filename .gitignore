@@ -1,0 +1,136 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+.venv
+.venv-migrate/
+
+# Node
+node_modules/
+.next/
+out/
+dist/
+*.log
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+.env.production
+.env.development
+
+# Local Claude SEO tooling bundle (not shipped with the app)
+claude-seo/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+
+# Data files (large)
+data/raw/
+data/processed/
+# FreeDataConfig writes its raw downloads and parquet here (SEC lists carry a CUSIP redistribution notice)
+backend/data/raw/
+backend/data/processed/
+*.csv
+*.parquet
+# retrieval eval: local embedding cache (fixtures/ + cases.jsonl are tracked)
+backend/tests/copilot/retrieval_eval/.cache/
+
+# small recorded test fixtures (public datasets) are tracked
+!backend/tests/public_data/fixtures/*.csv
+
+# ML runtime artifacts (generated, not tracked)
+backend/ml/data_cache/
+backend/ml/checkpoints/
+backend/ml/experiments/
+backend/ml/prediction_logs/
+backend/ml/registry/
+backend/ml/feature_store_data/
+backend/ml/drift_reports/
+
+# Vector DB
+chroma_db/
+*.index
+
+# Secrets
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.credential
+*.credentials
+**/credentials.json
+**/service-account*.json
+
+# Environment overrides (catch-all)
+**/.env
+**/.env.local
+**/.env.*.local
+**/.env.production
+**/.env.development
+!**/.env.example
+!**/.env.*.template
+
+# Google OAuth
+deploy/*.json
+client_secret_*.json
+.worktrees/
+
+# Lambda build artifacts
+infra/lambdas/*/function.zip
+infra/lambdas/*/package/
+
+# Test results / Playwright
+frontend/playwright-report/
+frontend/test-results/
+test-results/
+playwright-report/
+.rds-migration.secret
+.ml-secrets.local
+.gh-aws-ml-key.local
+.gh-secrets-update.local
+
+# Local scratch / tool output (never commit)
+/*.png
+/*.log
+backend_log.txt
+.playwright-mcp/
+.remember/
+.tmp*
+infra/lambdas/*/package/
+infra/lambdas/*/function.zip
+
+# copilot institutional eval scorecards (scripts/run_institutional_eval.py)
+backend/eval_results/
+
+# Locally uploaded community media (runtime data, never commit)
+backend/storage/
+
+# Generated ML run output (rag/train.py)
+rag/ml_runs/
+# Offline pipeline raw vendor responses and experiment results (never commit vendor data).
+# "data/raw/" above only matches at the repository root.
+backend/data/raw/

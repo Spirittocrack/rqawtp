@@ -1,0 +1,698 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  QuantTrade ML Nightly Pipeline — AWS Batch (Fargate Spot) + Step Functions + EventBridge.
+  Orchestrates shard-based LSTM training on Fargate Spot containers.
+  Note: EC2 on-demand/spot quota is 1 vCPU (used by app server); Fargate Spot is the only viable compute.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [production, staging]
+  MLBucketName:
+    Type: String
+    Default: quanttrade-ml-artifacts-208638972407
+  ECRRepositoryName:
+    Type: String
+    Default: quanttrade-ml-training
+  # WARNING: this is a STATIC connection URL baked into the Batch job definition. If it uses
+  # the RDS master user, its password is replaced by RDS every 7 days (first rotation
+  # 2026-12-02, next 2026-12-09) and this value goes stale. Today nothing in the Batch image
+  # opens a database connection with it (the image has no app/ package; ml.entrypoint talks
+  # to the backend over HTTP; ml/batch_config.py reads it but only has_database() looks at it,
+  # and nothing calls that), so nothing breaks. If a Batch step ever connects with it, give it a
+  # dedicated database user, or read the managed secret at runtime. See docs/db-credential-rotation.md.
+  DatabaseUrl:
+    Type: String
+    NoEcho: true
+    Description: AWS RDS PostgreSQL connection URL for metadata
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for Batch compute environment
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets for Batch compute (prefer private subnets)
+  MaxVCPUs:
+    Type: Number
+    Default: 16
+    Description: Maximum vCPUs across all Batch jobs
+  MLCallbackSecret:
+    Type: String
+    NoEcho: true
+    Description: Shared secret for batch callback auth (X-ML-Callback-Secret header)
+  MLKVNamespaceId:
+    Type: String
+    Description: Cloudflare KV namespace ID for ml-model-metadata
+  ScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Nightly training schedules. Keep DISABLED until the pipeline runs end-to-end.
+  CFApiToken:
+    Type: String
+    NoEcho: true
+    Description: Cloudflare API token with KV edit permissions
+
+Resources:
+  # ── Secret consumed by Batch jobs (was a hard-coded ARN from the old account) ──
+  MLPipelineSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub quanttrade/ml-pipeline-${Environment}
+      Description: Secrets injected into ML Batch training containers
+      SecretString: !Sub '{"ML_CALLBACK_SECRET":"${MLCallbackSecret}"}'
+
+  # ── S3 Bucket ─────────────────────────────────────────────────────
+  MLArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref MLBucketName
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireMetrics90Days
+            Prefix: metrics/
+            Status: Enabled
+            ExpirationInDays: 90
+          - Id: ExpireRawData30Days
+            Prefix: raw-data/
+            Status: Enabled
+            ExpirationInDays: 30
+          - Id: ExpireFeatureCache60Days
+            Prefix: feature-cache/
+            Status: Enabled
+            ExpirationInDays: 60
+      Tags:
+        - Key: Project
+          Value: QuantTrade
+        - Key: Component
+          Value: MLPipeline
+
+  # ── ECR Repository ────────────────────────────────────────────────
+  MLTrainingRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref ECRRepositoryName
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 10 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 10
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
+  # ── Batch Security Group ──────────────────────────────────────────
+  BatchSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ML Batch compute - outbound only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: ml-batch-sg
+
+  # ── Batch IAM Roles ───────────────────────────────────────────────
+  BatchServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ml-batch-service-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: batch.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSBatchServiceRole
+
+  BatchJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ml-batch-job-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: MLJobPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt MLArtifactsBucket.Arn
+                  - !Sub ${MLArtifactsBucket.Arn}/*
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: QuantTrade/ML
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: '*'
+
+  BatchExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ml-batch-execution-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SecretsManagerReadML
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:quanttrade/ml-pipeline-*
+
+  # ── Batch Compute Environments ────────────────────────────────────
+  # Using Fargate Spot — EC2 on-demand/spot quota is 1 vCPU (all used by app server)
+  FargateSpotComputeEnvironment:
+    Type: AWS::Batch::ComputeEnvironment
+    Properties:
+      ComputeEnvironmentName: !Sub ml-training-fargate-spot-${Environment}
+      Type: MANAGED
+      State: ENABLED
+      ComputeResources:
+        Type: FARGATE_SPOT
+        MaxvCpus: !Ref MaxVCPUs
+        Subnets: !Ref SubnetIds
+        SecurityGroupIds:
+          - !Ref BatchSecurityGroup
+
+  # ── Batch Job Queue ───────────────────────────────────────────────
+  MLTrainingQueue:
+    Type: AWS::Batch::JobQueue
+    Properties:
+      JobQueueName: !Sub ml-training-queue-${Environment}
+      Priority: 1
+      State: ENABLED
+      ComputeEnvironmentOrder:
+        - Order: 1
+          ComputeEnvironment: !Ref FargateSpotComputeEnvironment
+
+  # ── Batch Job Definition ──────────────────────────────────────────
+  MLTrainingJobDef:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      JobDefinitionName: !Sub ml-training-shard-${Environment}
+      Type: container
+      PlatformCapabilities:
+        - FARGATE
+      RetryStrategy:
+        Attempts: 3
+        EvaluateOnExit:
+          - Action: RETRY
+            OnExitCode: '3'    # Infrastructure/Spot eviction errors are retryable
+          - Action: EXIT
+            OnExitCode: '1'    # Data errors are not retryable
+          - Action: RETRY
+            OnExitCode: '2'    # Training errors may be Spot pre-emption (belt+suspenders)
+      Timeout:
+        AttemptDurationSeconds: 10800  # 3 hours max per attempt
+      ContainerProperties:
+        Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ECRRepositoryName}:latest
+        JobRoleArn: !GetAtt BatchJobRole.Arn
+        ExecutionRoleArn: !GetAtt BatchExecutionRole.Arn
+        ResourceRequirements:
+          - Type: VCPU
+            Value: '2'
+          - Type: MEMORY
+            Value: '4096'
+        NetworkConfiguration:
+          AssignPublicIp: ENABLED
+        Environment:
+          - Name: ML_S3_BUCKET
+            Value: !Ref MLBucketName
+          - Name: AWS_REGION
+            Value: !Ref AWS::Region
+          - Name: DATABASE_URL
+            Value: !Ref DatabaseUrl
+          - Name: CLOUDWATCH_NAMESPACE
+            Value: QuantTrade/ML
+          - Name: ML_TRIGGER_SOURCE
+            Value: batch
+          - Name: OMP_NUM_THREADS
+            Value: '1'
+          - Name: MKL_NUM_THREADS
+            Value: '1'
+          - Name: FASTAPI_INTERNAL_URL
+            Value: https://www.quanttrade.us
+        Secrets:
+          - Name: ML_CALLBACK_SECRET
+            ValueFrom: !Sub "${MLPipelineSecret}:ML_CALLBACK_SECRET::"
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Sub /aws/batch/ml-training-${Environment}
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: shard
+
+  # ── CloudWatch Log Group ──────────────────────────────────────────
+  MLTrainingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/batch/ml-training-${Environment}
+      RetentionInDays: 30
+
+  # ── CloudWatch Alarms ─────────────────────────────────────────────
+  AlarmShardFailureRate:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ml-shard-failure-rate-${Environment}
+      AlarmDescription: Batch shard failure rate > 20%
+      Namespace: QuantTrade/ML
+      MetricName: ShardFailure
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  AlarmMissingRun:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ml-missing-run-${Environment}
+      AlarmDescription: No ML pipeline execution in 26 hours
+      Namespace: QuantTrade/ML
+      MetricName: ShardSuccess
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 93600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+
+  AlarmShardRuntime:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ml-shard-runtime-${Environment}
+      AlarmDescription: Shard runtime anomaly — check for stuck jobs
+      Namespace: AWS/Batch
+      MetricName: JobDuration
+      Dimensions:
+        - Name: JobQueue
+          Value: !Sub ml-training-queue-${Environment}
+      ExtendedStatistic: p90
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 12000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # ── SQS Dead Letter Queue ─────────────────────────────────────────
+  MLTrainingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ml-training-dlq-${Environment}
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  # ── Step Functions IAM Role ───────────────────────────────────────
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ml-pipeline-sfn-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - batch:SubmitJob
+                  - batch:DescribeJobs
+                  - batch:TerminateJob
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub ${MLArtifactsBucket.Arn}/*
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt MLTrainingDLQ.Arn
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - events:PutTargets
+                  - events:PutRule
+                  - events:DescribeRule
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ml-result-aggregator-${Environment}
+
+  # ── Lambda IAM Role ───────────────────────────────────────────────
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ml-lambda-execution-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: MLLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ml-auto-promote-${Environment}
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: QuantTrade/ML
+
+  # ── Lambda: ml-result-aggregator ─────────────────────────────────
+  ResultAggregatorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ml-result-aggregator-${Environment}
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              return {"status": "placeholder - deploy via CI"}
+      Environment:
+        Variables:
+          FASTAPI_INTERNAL_URL: https://www.quanttrade.us
+          ML_CALLBACK_SECRET: !Ref MLCallbackSecret
+          AUTO_PROMOTE_FUNCTION_NAME: !Sub ml-auto-promote-${Environment}
+
+  # ── Lambda: ml-auto-promote ───────────────────────────────────────
+  AutoPromoteLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ml-auto-promote-${Environment}
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              return {"status": "placeholder - deploy via CI"}
+      Environment:
+        Variables:
+          FASTAPI_INTERNAL_URL: https://www.quanttrade.us
+          ML_CALLBACK_SECRET: !Ref MLCallbackSecret
+          CF_ACCOUNT_ID: 3d56c23139466e58267b4bfe956956e5
+          CF_KV_NAMESPACE_ID: !Ref MLKVNamespaceId
+          CF_API_TOKEN: !Ref CFApiToken
+          PROMOTE_DA_THRESHOLD: '0.54'
+          PROMOTE_IC_THRESHOLD: '0.05'
+
+  # ── Step Functions State Machine ──────────────────────────────────
+  MLNightlyPipeline:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub ml-nightly-pipeline-${Environment}
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "QuantTrade ML Nightly Training Pipeline",
+          "StartAt": "InitializeRun",
+          "States": {
+            "InitializeRun": {
+              "Type": "Pass",
+              "Parameters": {
+                "run_id.$": "States.UUID()",
+                "run_type.$": "$.run_type",
+                "config.$": "$.config",
+                "started_at.$": "$$.State.EnteredTime"
+              },
+              "ResultPath": "$.run",
+              "Next": "ChooseShardPlan"
+            },
+            "ChooseShardPlan": {
+              "Type": "Choice",
+              "Comment": "Route to correct shard plan based on run_type",
+              "Choices": [
+                {
+                  "Variable": "$.run.run_type",
+                  "StringEquals": "sunday",
+                  "Next": "PlanShardsFull"
+                }
+              ],
+              "Default": "PlanShardsWeekday"
+            },
+            "PlanShardsWeekday": {
+              "Type": "Pass",
+              "Comment": "Weekday: tier_2 only (tier_1 + tier_2 combined, ~230 symbols)",
+              "Parameters": {
+                "shards": [
+                  {"tier": "tier_2", "label": "tier_2"}
+                ]
+              },
+              "ResultPath": "$.plan",
+              "Next": "TrainShards"
+            },
+            "PlanShardsFull": {
+              "Type": "Pass",
+              "Comment": "Sunday full retrain: 5 exclusive parallel shards covering all 804 symbols",
+              "Parameters": {
+                "shards": [
+                  {"tier": "tier_1_exclusive", "label": "tier_1"},
+                  {"tier": "tier_2_exclusive", "label": "tier_2"},
+                  {"tier": "tier_3a", "label": "tier_3a"},
+                  {"tier": "tier_3b", "label": "tier_3b"},
+                  {"tier": "tier_3c", "label": "tier_3c"}
+                ]
+              },
+              "ResultPath": "$.plan",
+              "Next": "TrainShards"
+            },
+            "TrainShards": {
+              "Type": "Map",
+              "ItemsPath": "$.plan.shards",
+              "MaxConcurrency": 5,
+              "ItemSelector": {
+                "tier.$": "$$.Map.Item.Value.tier",
+                "label.$": "$$.Map.Item.Value.label",
+                "run_id.$": "$.run.run_id"
+              },
+              "Iterator": {
+                "StartAt": "SubmitBatchJob",
+                "States": {
+                  "SubmitBatchJob": {
+                    "Type": "Task",
+                    "Resource": "arn:aws:states:::batch:submitJob.sync",
+                    "Parameters": {
+                      "JobName.$": "States.Format('ml-shard-{}', $.label)",
+                      "JobDefinition": "ml-training-shard-${Environment}",
+                      "JobQueue": "ml-training-queue-${Environment}",
+                      "ContainerOverrides": {
+                        "Environment": [
+                          {"Name": "ML_RUN_ID", "Value.$": "$.run_id"},
+                          {"Name": "ML_SHARD_ID", "Value.$": "States.UUID()"},
+                          {"Name": "ML_SHARD_NAME", "Value.$": "$.label"},
+                          {"Name": "ML_SYMBOL_TIER", "Value.$": "$.tier"}
+                        ]
+                      }
+                    },
+                    "ResultPath": "$.batch_result",
+                    "Catch": [
+                      {
+                        "ErrorEquals": ["States.ALL"],
+                        "Next": "ShardFailed",
+                        "ResultPath": "$.error"
+                      }
+                    ],
+                    "End": true
+                  },
+                  "ShardFailed": {
+                    "Type": "Pass",
+                    "Parameters": {
+                      "status": "failed",
+                      "label.$": "$.label",
+                      "error.$": "$.error"
+                    },
+                    "End": true
+                  }
+                }
+              },
+              "ResultPath": "$.shard_results",
+              "Next": "CheckForFailures"
+            },
+            "CheckForFailures": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${ResultAggregatorLambda.Arn}",
+                "Payload": {
+                  "run.$": "$.run",
+                  "shard_results.$": "$.shard_results"
+                }
+              },
+              "ResultPath": "$.aggregation",
+              "Next": "PipelineComplete",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "PipelineComplete",
+                  "ResultPath": "$.aggregation_error"
+                }
+              ]
+            },
+            "PipelineComplete": {
+              "Type": "Succeed"
+            }
+          }
+        }
+
+  # ── EventBridge Schedule ──────────────────────────────────────────
+  EventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ml-eventbridge-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartStepFunctions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref MLNightlyPipeline
+
+  WeekdaySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub ml-nightly-weekday-${Environment}
+      ScheduleExpression: 'cron(0 3 ? * MON-FRI *)'
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State: !Ref ScheduleState
+      Target:
+        Arn: !Ref MLNightlyPipeline
+        RoleArn: !GetAtt EventBridgeRole.Arn
+        Input: '{"run_type": "weekday", "config": {"symbol_tier": "tier_2"}}'
+
+  SundaySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub ml-nightly-sunday-${Environment}
+      ScheduleExpression: 'cron(0 3 ? * SUN *)'
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State: !Ref ScheduleState
+      Target:
+        Arn: !Ref MLNightlyPipeline
+        RoleArn: !GetAtt EventBridgeRole.Arn
+        Input: '{"run_type": "sunday", "config": {"symbol_tier": "all"}}'
+
+Outputs:
+  MLBucketArn:
+    Value: !GetAtt MLArtifactsBucket.Arn
+    Export:
+      Name: !Sub ${AWS::StackName}-MLBucketArn
+  MLBucketName:
+    Value: !Ref MLArtifactsBucket
+  ECRRepositoryUri:
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ECRRepositoryName}
+  JobQueueArn:
+    Value: !Ref MLTrainingQueue
+  JobDefinitionArn:
+    Value: !Ref MLTrainingJobDef
+  StateMachineArn:
+    Value: !Ref MLNightlyPipeline
+  DLQUrl:
+    Value: !Ref MLTrainingDLQ

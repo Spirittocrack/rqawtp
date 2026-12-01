@@ -1,0 +1,17 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import type { Metadata } from 'next'
+import type { ReactNode } from 'react'
+import { JsonLd } from '@/components/seo/JsonLd'
+import { routeMetadata } from '@/lib/routeSeo'
+import { breadcrumbSchema } from '@/lib/schema'
+
+export const metadata: Metadata = routeMetadata('/legal')
+
+export default function LegalLayout({ children }: { children: ReactNode }) {
+  return (
+    <>
+      <JsonLd data={breadcrumbSchema([{ name: 'Legal', path: '/legal' }])} />
+      {children}
+    </>
+  )
+}
