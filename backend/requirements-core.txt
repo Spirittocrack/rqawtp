@@ -2,7 +2,7 @@
 # Core requirements for Phase 1 - install these first
 # FastAPI and server
 fastapi>=0.115.0,<0.166.0
-uvicorn[standard]==0.55.0
+uvicorn[standard]==0.58.0
 pydantic>=2.7.4,<3.0.0
 pydantic-settings>=2.1.0,<3.0.0
 python-jose[cryptography]>=3.5.0
@@ -29,7 +29,7 @@ pandas>=2.2.0,<3.0.0
 numpy>=1.26.2,<2.0.0
 requests>=2.33.0
 beautifulsoup4==4.12.2
-httpx==0.25.2
+httpx==0.29.0
 
 # Technical analysis
 ta==0.11.0
