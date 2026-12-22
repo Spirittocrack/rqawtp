@@ -9,7 +9,7 @@ python-multipart>=0.0.9
 # Database
 sqlalchemy>=2.0.45
 psycopg[binary]>=3.1.0
-pgvector>=0.3.0
+pgvector>=0.5.1
 
 # Authentication
 bcrypt>=4.0.0

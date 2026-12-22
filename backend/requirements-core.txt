@@ -12,11 +12,11 @@ python-multipart>=0.0.28
 # Database
 sqlalchemy>=2.0.45  # Updated for Python 3.14 compatibility
 psycopg[binary]>=3.1.0  # Use psycopg3 for Python 3.14 compatibility
-alembic==1.12.1
-pgvector==0.2.4
+alembic==1.20.1
+pgvector==0.5.1
 
 # Background jobs
-celery==5.3.4
+celery==5.7.0
 # kombu is pinned because celery 5.3.4 allows any kombu<6 and kombu>=5.7 refuses
 # redis-py<6.1 at broker connect (VersionMismatch), which crash-looped the
 # celery-worker. Bump kombu and redis together.
