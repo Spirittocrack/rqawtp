@@ -44,7 +44,7 @@ alpaca-py>=0.13.0
 robin_stocks>=3.0.0
 
 # Public.com — real-time quotes, option chains, batch pricing (US stocks/ETFs/crypto/bonds)
-publicdotcom-py>=0.1.10
+publicdotcom-py>=0.2.2
 
 # Technical analysis & feature engineering
 ta==0.11.0
