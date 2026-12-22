@@ -19,7 +19,7 @@ celery==5.3.4
 # kombu is pinned because celery 5.3.4 allows any kombu<6 and kombu>=5.7 refuses
 # redis-py<6.1 at broker connect (VersionMismatch), which crash-looped the
 # celery-worker. Bump kombu and redis together.
-kombu==5.6.2
+kombu==5.7.0
 redis==5.0.1
 
 # Data fetching
@@ -113,4 +113,4 @@ arch==9.0.0  # pinned: 7.x breaks on pandas 3
 # Linked accounts (read-only brokerage connect)
 cryptography>=43
 plaid-python==47.0.0
-snaptrade-python-sdk==13.4.13
+snaptrade-python-sdk==13.5.4
