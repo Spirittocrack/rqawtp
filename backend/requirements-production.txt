@@ -47,7 +47,7 @@ email-validator>=2.1.0
 ta>=0.11.0
 
 # Data fetching
-yfinance==0.2.32
+yfinance==1.9.0
 pandas>=2.2.0,<3.0.0
 numpy>=1.26.2,<2.0.0
 

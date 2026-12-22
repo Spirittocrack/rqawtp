@@ -23,7 +23,7 @@ kombu==5.6.2
 redis==5.0.1
 
 # Data fetching
-yfinance>=1.2.2
+yfinance>=1.9.0
 pandas>=2.2.0
 numpy>=1.26.2
 requests>=2.33.0  # <2.33.0 had CVE-2024-35195 (proxy credential leak) + SSRF fixes
